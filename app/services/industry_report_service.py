@@ -1,5 +1,4 @@
 import asyncio
-import html
 from collections import OrderedDict
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
@@ -11,8 +10,10 @@ from app.models.domain import IndustryPerformance, NewsItem, PortfolioItem
 from app.models.llm import IndustryReport, IndustryReportDraft
 from app.repositories.base import PortfolioRepository
 from app.services.industry_map import SECTOR_ZH, UNKNOWN_INDUSTRY, lookup_industry
-from app.services.market_report_service import _taipei_now, describe_close, is_tw_symbol
-from app.services.news_service import NewsService
+from app.services.market_report_service import (
+    BIG_MOVE_PCT, DOWN_WORDS, FLAT_BAND, UP_WORDS, _taipei_now, describe_close, is_tw_symbol,
+)
+from app.services.news_service import NewsService, sanitize_news_field
 from app.core.config import settings
 from app.core.gemini_options import thinking_kwargs
 from app.core.logging import logger
@@ -24,16 +25,12 @@ import re
 # 價格方向用語。刻意不收「強勢」「創高」：前者常指基本面、後者常指營收創高，誤判率高。
 _UP_WORDS = ("上攻", "攻頂", "大漲", "上漲", "走高", "勁揚", "漲停", "收紅")
 _DOWN_WORDS = ("下跌", "回檔", "重挫", "走低", "下挫", "大跌", "走弱", "收黑")
-# 產業持股平均漲跌幅超過此值視為「大幅波動」：需另搜漲跌原因新聞，且說明必須交代原因
-_BIG_MOVE = 3.0
+_BIG_MOVE = BIG_MOVE_PCT
 # 漲跌幅絕對值低於此值視為平盤，不做方向檢查 (避免 +0.1% 卻被指控「寫了回檔」)
 _FLAT_BAND = 0.5
 
 
-def _news_field(value: str) -> str:
-    """限制外部新聞欄位，並避免內容偽造不可信區塊的結束標記。"""
-    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", value or "")[:500]
-    return html.escape(cleaned, quote=False)
+_news_field = sanitize_news_field
 
 
 def find_price_contradictions(

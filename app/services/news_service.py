@@ -1,3 +1,5 @@
+import html
+import re
 import time
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
@@ -9,6 +11,12 @@ from app.models.domain import NewsItem
 from app.core.config import settings
 from app.core.logging import logger
 from app.core.retry import with_retry, with_async_retry
+
+
+def sanitize_news_field(value: str) -> str:
+    """限制外部新聞欄位長度與控制字元，並避免內容偽造不可信區塊的結束標記。"""
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", value or "")[:500]
+    return html.escape(cleaned, quote=False)
 
 
 def _parse_yf_datetime(raw: Any) -> Optional[datetime]:

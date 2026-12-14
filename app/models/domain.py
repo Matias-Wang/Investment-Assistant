@@ -137,6 +137,14 @@ class IndustryPerformance(BaseModel):
     data_dates: Dict[str, str] = Field(default_factory=dict)
 
 
+class HoldingMove(BaseModel):
+    """單一持股最近交易日漲跌 (由代碼計算，供市場報告的持股區塊使用)"""
+    ticker: str
+    name: str
+    change_percent: float
+    data_date: Optional[str] = None
+
+
 class MarketIndexItem(BaseModel):
     """
     市場大盤主要指數即時數據

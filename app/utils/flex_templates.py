@@ -735,6 +735,35 @@ def build_market_report_flex_message(report: Any, indices: List[Any], label: str
             "contents": index_boxes[2:4]
         })
 
+    # 持股表現 (代碼算出的實際漲跌，非 LLM 轉述)
+    holding_section: List[Dict[str, Any]] = []
+    holdings = getattr(report, "holdings", None) or []
+    if holdings:
+        rows = []
+        for m in holdings[:6]:
+            color = "#C62828" if m.change_percent >= 0 else "#2E7D32"  # 台股習慣紅漲綠跌
+            rows.append({
+                "type": "box",
+                "layout": "horizontal",
+                "margin": "xs",
+                "contents": [
+                    {"type": "text", "text": f"{m.ticker} {m.name}", "size": "xs", "color": "#424242", "flex": 3},
+                    {"type": "text", "text": f"{m.change_percent:+.2f}%", "size": "xs", "weight": "bold",
+                     "color": color, "align": "end", "flex": 1},
+                ],
+            })
+        holding_section = [
+            {"type": "separator", "margin": "sm"},
+            {
+                "type": "box",
+                "layout": "vertical",
+                "margin": "sm",
+                "contents": [
+                    {"type": "text", "text": "💼 您的持股表現:", "size": "xs", "weight": "bold", "color": "#311B92"}
+                ] + rows,
+            },
+        ]
+
     # 頭條條目
     headline_boxes = []
     for h in report.key_headlines[:4]:
@@ -817,6 +846,7 @@ def build_market_report_flex_message(report: Any, indices: List[Any], label: str
                     "wrap": True,
                     "margin": "xs"
                 },
+                *holding_section,
                 {"type": "separator", "margin": "sm"},
                 # 重大新聞焦點
                 {
