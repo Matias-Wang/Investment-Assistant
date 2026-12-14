@@ -1,4 +1,5 @@
 import time
+from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
 from typing import Any, List, Optional
 import httpx
@@ -148,7 +149,8 @@ class NewsService:
         query = f"{ticker} {company_name}".strip()
         base_url = "https://news.google.com/rss/search"
         params = {
-            "q": query,
+            # when:3d 讓 Google 只回近 3 日結果；否則依相關度排序，常回到數週前的舊聞
+            "q": f"{query} when:3d",
             "hl": "zh-TW",
             "gl": "TW",
             "ceid": "TW:zh-Hant",
@@ -183,6 +185,14 @@ class NewsService:
                     pub_date_raw = node.pubDate.text if node.pubDate else ""
                     source = node.source.text if node.source else "Google News"
                     desc = node.description.text if node.description else ""
+
+                    # cutoff_dt 原本算了卻未套用，舊新聞 (如上月營收) 會混進報告
+                    try:
+                        pub_dt = parsedate_to_datetime(pub_date_raw) if pub_date_raw else None
+                    except (TypeError, ValueError):
+                        pub_dt = None
+                    if pub_dt and pub_dt.tzinfo and pub_dt < cutoff_dt:
+                        continue
 
                     # 清理 description 內的 HTML 標籤
                     if desc:

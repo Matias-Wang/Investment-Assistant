@@ -24,6 +24,8 @@ import re
 # 價格方向用語。刻意不收「強勢」「創高」：前者常指基本面、後者常指營收創高，誤判率高。
 _UP_WORDS = ("上攻", "攻頂", "大漲", "上漲", "走高", "勁揚", "漲停", "收紅")
 _DOWN_WORDS = ("下跌", "回檔", "重挫", "走低", "下挫", "大跌", "走弱", "收黑")
+# 產業持股平均漲跌幅超過此值視為「大幅波動」：需另搜漲跌原因新聞，且說明必須交代原因
+_BIG_MOVE = 3.0
 # 漲跌幅絕對值低於此值視為平盤，不做方向檢查 (避免 +0.1% 卻被指控「寫了回檔」)
 _FLAT_BAND = 0.5
 
@@ -223,8 +225,13 @@ class IndustryReportService:
             ))
         return result
 
-    async def _industry_news(self, industry: str, items: List[PortfolioItem]) -> List[NewsItem]:
+    async def _industry_news(
+        self, industry: str, items: List[PortfolioItem], change_pct: Optional[float] = None
+    ) -> List[NewsItem]:
         """產業關鍵字新聞 + 該產業持股的 yfinance 新聞。
+
+        大幅波動時優先搜尋漲跌原因：只搜公司名稱會撈到營收創高等利多稿，
+        報告就會在股價重挫當天寫出「表現優異」，與市場實況背離。
 
         Google News RSS 從 Cloud Run 會被封鎖 (見 NewsService)，故必須攔下例外並以 yfinance 補足。
         """
@@ -232,6 +239,13 @@ class IndustryReportService:
         # 持股本身的新聞排最前面：只搜產業詞會撈到不相干的泛科技新聞 (如資料中心電力)，
         # 使該產業的說明偏離持股實況。產業詞新聞僅作補充。
         queries = [(it.name, "") for it in items] + [(f"{industry} 產業", "")]
+        if change_pct is not None and abs(change_pct) >= _BIG_MOVE:
+            move = "下跌 原因" if change_pct < 0 else "上漲 原因"
+            queries = (
+                [(f"{it.name} 股價 {move}", "") for it in items]
+                + [(f"{industry} 族群 {move}", "")]
+                + queries
+            )
         for q, extra in queries:
             try:
                 news.extend(await self.news_service.fetch_google_news_rss(q, extra))
@@ -298,12 +312,14 @@ class IndustryReportService:
         performance = await asyncio.to_thread(self.fetch_industry_performance, groups)
         now = _taipei_now()
 
+        perf_by_name = {p.industry: p for p in performance}
         news_by_industry: Dict[str, List[NewsItem]] = {}
         for industry, items in groups.items():
-            news_by_industry[industry] = await self._industry_news(industry, items)
+            news_by_industry[industry] = await self._industry_news(
+                industry, items, perf_by_name[industry].avg_change_percent
+            )
 
         blocks = []
-        perf_by_name = {p.industry: p for p in performance}
         for industry, items in groups.items():
             p = perf_by_name[industry]
             sign = "+" if p.avg_change_percent >= 0 else ""
@@ -339,7 +355,10 @@ class IndustryReportService:
 
 【分析任務指引】
 1. title: 精簡的產業快訊標題。
-2. industries: 針對每個產業各產出一則 (產業名稱必須完全等於：{industry_names})，含 outlook(偏多/中性/偏空，代表「新聞面」展望) 與 summary(1-2 句話)。若新聞面展望與該產業持股最近交易日漲跌方向相反，可在 summary 以「與近期股價表現相左」之類不含方向詞的說法點出背離。
+2. industries: 針對每個產業各產出一則 (產業名稱必須完全等於：{industry_names})，含 outlook(偏多/中性/偏空，代表「新聞面」展望) 與 summary(1-2 句話)。
+   - 持股平均漲跌幅絕對值 ≥ {_BIG_MOVE:.0f}% 者為「大幅波動」：summary 第一句必須交代新聞中可見的波動原因 (如法人調節、利多出盡、同業消息、評等調整)；新聞中找不到原因時，必須明寫「新聞未揭露本次大幅波動的原因」，不得只列與波動方向相反的利多或利空。
+   - 新聞面展望與股價方向相反時，必須在 summary 以「與近期股價表現相左」之類的說法點出背離，不得只寫單面敘述讓讀者誤以為該產業表現優異或不佳。
+   - 營收、市佔等數據屬過去期間的成果，請標明期間 (如「11 月營收」)，不可寫成當前市場表現。
 3. key_headlines: 提煉 3 則最核心的產業大事 (每條 20 字以內)。
 4. portfolio_insight: 分析這些產業動態對用戶持股的有利/不利與程度。
 5. actionable_takeaway: 給用戶一句明確的短線操作或風控叮嚀。
