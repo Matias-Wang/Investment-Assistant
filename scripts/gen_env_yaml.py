@@ -27,6 +27,7 @@ SECRET_KEYS = [
     "LINE_CHANNEL_SECRET",
     "LINE_CHANNEL_ACCESS_TOKEN",
     "ADMIN_API_KEY",
+    "DASHBOARD_KEY",
 ]
 
 
@@ -65,6 +66,15 @@ def build_yaml() -> str:
         f'GROUNDING_MODE: "{settings.GROUNDING_MODE}"',
         f'GROUNDING_ENTAILMENT_THRESHOLD: "{settings.GROUNDING_ENTAILMENT_THRESHOLD}"',
         f'GROUNDING_INTRA_OP_THREADS: "{settings.GROUNDING_INTRA_OP_THREADS}"',
+        "",
+        "# --- 看板（台美股盤後快照＋Podcast 交叉比對）---",
+        f'WATCH_ENABLED: "{str(settings.WATCH_ENABLED).lower()}"',
+        f'PODCAST_JOB_NAME: "{settings.PODCAST_JOB_NAME or "podcast-transcribe"}"',
+        f'PODCAST_JOB_REGION: "{settings.PODCAST_JOB_REGION}"',
+        f'PODCAST_BACKFILL_DAYS: "{settings.PODCAST_BACKFILL_DAYS}"',
+        f'WHISPER_MODEL_SIZE: "{settings.WHISPER_MODEL_SIZE}"',
+        f'WHISPER_COMPUTE_TYPE: "{settings.WHISPER_COMPUTE_TYPE}"',
+        f'WHISPER_CPU_THREADS: "{settings.WHISPER_CPU_THREADS}"',
         "",
         "# --- 以下僅在 ENABLE_SCHEDULER=true 時才有作用，保留供本機除錯用 ---",
         f'SELL_CHECK_INTERVAL_MINUTES: "{settings.SELL_CHECK_INTERVAL_MINUTES}"',

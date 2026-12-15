@@ -1,0 +1,5 @@
+# Podcast 轉錄 Cloud Run Job 專用（Dockerfile.podcast）。主服務映像不需要。
+-r requirements.txt
+faster-whisper>=1.1.0          # 免費、CPU 推論的 Whisper（CTranslate2）
+opencc-python-reimplemented>=0.1.7  # 轉錄結果簡轉繁，避免「台积电」比對不到
+av>=11,<17                      # 2026-12 實測：faster-whisper 1.2.1 配 PyAV 19 會在開檔時報 metadata_errors 錯誤，16.1 正常

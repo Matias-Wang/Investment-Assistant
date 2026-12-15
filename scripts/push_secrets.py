@@ -30,6 +30,7 @@ SECRET_MAP = {
     "LINE_CHANNEL_SECRET": "line-channel-secret",
     "LINE_CHANNEL_ACCESS_TOKEN": "line-channel-access-token",
     "ADMIN_API_KEY": "admin-api-key",
+    "DASHBOARD_KEY": "dashboard-key",
 }
 
 ENV_FILE = ".env"

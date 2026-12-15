@@ -1,0 +1,27 @@
+# ==========================================
+# Podcast 轉錄 Cloud Run Job
+#   python -m app.watch.job
+# 與主服務同一份程式碼，只是多裝 faster-whisper，並預先下載模型，
+# 避免每次執行都花一分鐘從 Hugging Face 下載。
+# ==========================================
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    APP_ENV=production \
+    HF_HOME=/app/.hf
+
+WORKDIR /app
+
+COPY requirements.txt requirements-podcast.txt ./
+RUN pip install --no-cache-dir -r requirements-podcast.txt
+
+ARG WHISPER_MODEL_SIZE=small
+RUN python -c "from faster_whisper import WhisperModel; WhisperModel('${WHISPER_MODEL_SIZE}', device='cpu', compute_type='int8')"
+
+RUN useradd -m -u 1000 appuser
+COPY --chown=appuser:appuser . .
+RUN chown -R appuser:appuser /app/.hf
+USER appuser
+
+CMD ["python", "-m", "app.watch.job"]
