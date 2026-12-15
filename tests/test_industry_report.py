@@ -442,3 +442,41 @@ def test_stale_holding_excluded_from_industry_average():
     assert perf["光通訊"].tickers == ["3081", "6442"]
     assert perf["AI"].avg_change_percent == 1.0
 
+
+
+@pytest.mark.asyncio
+async def test_big_move_searches_for_cause_first(report):
+    """大跌時只搜公司名會撈到營收利多稿；需先搜漲跌原因，且 prompt 要求交代原因。"""
+    repo = AsyncMock()
+    repo.get_all = AsyncMock(return_value=[_item("6442", "光聖")])
+    news = MagicMock()
+    news.fetch_google_news_rss = AsyncMock(return_value=[])
+    news.fetch_yfinance_news = MagicMock(return_value=[])
+    svc = IndustryReportService(repo, news)
+    svc._fetch_change_percent = MagicMock(return_value=(-9.93, "2026-12-11"))
+    svc._call_gemini_report = MagicMock(return_value=report)
+    svc._get_client = MagicMock()
+
+    await svc.generate_industry_report()
+    queries = [c.args[0] for c in news.fetch_google_news_rss.await_args_list]
+    assert queries[0] == "光聖 股價 下跌 原因"
+    assert "光通訊 族群 下跌 原因" in queries and "光聖" in queries
+    prompt = svc._call_gemini_report.call_args.args[1]
+    assert "新聞未揭露本次大幅波動的原因" in prompt
+
+
+@pytest.mark.asyncio
+async def test_small_move_keeps_plain_queries(report):
+    repo = AsyncMock()
+    repo.get_all = AsyncMock(return_value=[_item("2330", "台積電")])
+    news = MagicMock()
+    news.fetch_google_news_rss = AsyncMock(return_value=[])
+    news.fetch_yfinance_news = MagicMock(return_value=[])
+    svc = IndustryReportService(repo, news)
+    svc._fetch_change_percent = MagicMock(return_value=(1.2, "2026-12-11"))
+    svc._call_gemini_report = MagicMock(return_value=report)
+    svc._get_client = MagicMock()
+
+    await svc.generate_industry_report()
+    queries = [c.args[0] for c in news.fetch_google_news_rss.await_args_list]
+    assert queries == ["台積電", "半導體 產業"]

@@ -268,3 +268,35 @@ async def test_both_sources_failing_returns_no_news_marker():
             text = await svc.get_recent_news_text("2330", "台積電")
 
     assert "查無" in text
+
+
+@pytest.mark.asyncio
+async def test_rss_drops_items_older_than_3_days():
+    """cutoff 曾算了卻未套用：上月營收等舊聞混進報告，與當日行情背離。"""
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
+    now = datetime.now(timezone.utc)
+    xml = f"""<?xml version="1.0"?><rss><channel>
+      <item><title>新聞</title><pubDate>{format_datetime(now - timedelta(hours=5))}</pubDate></item>
+      <item><title>舊聞</title><pubDate>{format_datetime(now - timedelta(days=10))}</pubDate></item>
+    </channel></rss>""".encode()
+    resp = MagicMock(status_code=200, content=xml, request=MagicMock())
+    captured = {}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, *a, **k):
+            captured.update(k.get("params", {}))
+            return resp
+
+    svc = NewsService()
+    with patch("app.services.news_service.httpx.AsyncClient", return_value=FakeClient()):
+        got = await svc.fetch_google_news_rss.__wrapped__(svc, "光聖", "")
+    assert [n.title for n in got] == ["新聞"]
+    assert captured["q"].endswith("when:3d")

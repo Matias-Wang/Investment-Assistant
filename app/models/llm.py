@@ -1,5 +1,6 @@
 from typing import List, Literal
 from pydantic import BaseModel, Field
+from app.models.domain import HoldingMove
 
 
 class BuyRecommendation(BaseModel):
@@ -70,6 +71,7 @@ class MarketReport(MarketReportDraft):
     """最終推播用市場報告：資料基準與產出時間一律由代碼填入，不經 LLM。"""
     date_str: str = Field(..., description="報告產出時間，例如 '2026-09-07 08:00'")
     data_basis: str = Field(default="", description="行情資料時點，例如 '台股 11/16 收盤・美股 11/16 收盤'")
+    holdings: List[HoldingMove] = Field(default_factory=list, description="本市場持股的實際漲跌，由代碼填入")
 
 
 class IndustrySection(BaseModel):

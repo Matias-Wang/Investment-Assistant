@@ -1,4 +1,7 @@
+import html
+import re
 import time
+from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
 from typing import Any, List, Optional
 import httpx
@@ -8,6 +11,12 @@ from app.models.domain import NewsItem
 from app.core.config import settings
 from app.core.logging import logger
 from app.core.retry import with_retry, with_async_retry
+
+
+def sanitize_news_field(value: str) -> str:
+    """限制外部新聞欄位長度與控制字元，並避免內容偽造不可信區塊的結束標記。"""
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", value or "")[:500]
+    return html.escape(cleaned, quote=False)
 
 
 def _parse_yf_datetime(raw: Any) -> Optional[datetime]:
@@ -148,7 +157,8 @@ class NewsService:
         query = f"{ticker} {company_name}".strip()
         base_url = "https://news.google.com/rss/search"
         params = {
-            "q": query,
+            # when:3d 讓 Google 只回近 3 日結果；否則依相關度排序，常回到數週前的舊聞
+            "q": f"{query} when:3d",
             "hl": "zh-TW",
             "gl": "TW",
             "ceid": "TW:zh-Hant",
@@ -183,6 +193,14 @@ class NewsService:
                     pub_date_raw = node.pubDate.text if node.pubDate else ""
                     source = node.source.text if node.source else "Google News"
                     desc = node.description.text if node.description else ""
+
+                    # cutoff_dt 原本算了卻未套用，舊新聞 (如上月營收) 會混進報告
+                    try:
+                        pub_dt = parsedate_to_datetime(pub_date_raw) if pub_date_raw else None
+                    except (TypeError, ValueError):
+                        pub_dt = None
+                    if pub_dt and pub_dt.tzinfo and pub_dt < cutoff_dt:
+                        continue
 
                     # 清理 description 內的 HTML 標籤
                     if desc:

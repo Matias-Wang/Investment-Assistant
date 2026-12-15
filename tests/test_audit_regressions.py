@@ -188,6 +188,7 @@ async def test_regression_market_report_generation_structure():
         actionable_takeaway="按兵不動"
     )
     service._call_gemini_report = MagicMock(return_value=mock_report)
+    service._get_client = MagicMock()  # 測試環境無 GEMINI_API_KEY
 
     report, indices = await service.generate_market_report()
     assert report is not None
