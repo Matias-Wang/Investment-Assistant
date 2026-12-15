@@ -140,6 +140,47 @@ class Settings(BaseSettings):
     INDUSTRY_REPORT_CRON_MINUTE: int = 30
     INDUSTRY_REPORT_CRON_DAYS: str = "mon-sun"
 
+    # --- 看板：台美股盤後快照＋Podcast 交叉比對 ----------------------------
+    WATCH_ENABLED: bool = True
+    WATCH_JSON_PATH: str = "data/watch.json"      # 本機 JSON 後端的存放位置
+    # 看板網頁的存取密鑰。留空時看板關閉（fail-closed），避免持股與追蹤清單公開。
+    DASHBOARD_KEY: str = ""
+    # 盤後快照時間（台北時間）：台股 13:30 收盤；美股冬令 05:00、夏令 04:00 收盤
+    WATCH_TW_SNAPSHOT_HOUR: int = 14
+    WATCH_TW_SNAPSHOT_MINUTE: int = 30
+    WATCH_US_SNAPSHOT_HOUR: int = 6
+    WATCH_US_SNAPSHOT_MINUTE: int = 0
+    # Podcast 輪詢時段（台北時間，依兩個節目近一年上架時間安排，見 app/watch/feeds.py）
+    #   財報狗：週一、三、五 07:02 上架 → 07:30、09:00
+    #   股癌：  週三、六 15:00–17:00 上架 → 15:30、16:30、17:30
+    #   每天 22:00 再全部掃一次，補抓臨時加更或延後上架
+    PODCAST_POLL_CRONS: Union[List[str], str] = Field(
+        default_factory=lambda: [
+            "mon,wed,fri 7 30",
+            "mon,wed,fri 9 0",
+            "wed,sat 15 30",
+            "wed,sat 16 30",
+            "wed,sat 17 30",
+            "mon-sun 22 0",
+        ]
+    )
+    PODCAST_BACKFILL_DAYS: int = 7                # 首次上線時往回處理幾天內的單集
+    PODCAST_JOB_NAME: str = ""                    # Cloud Run Job 名稱；留空則在本機背景處理
+    PODCAST_JOB_REGION: str = "asia-east1"
+    PODCAST_SUMMARY_MAX_OUTPUT_TOKENS: int = 1024
+    # faster-whisper：small 在 2 vCPU 上約 0.3 倍音檔長度；medium 準確度較好但慢約 2 倍
+    WHISPER_MODEL_SIZE: str = "small"
+    WHISPER_COMPUTE_TYPE: str = "int8"
+    WHISPER_CPU_THREADS: int = 2
+
+    @field_validator("PODCAST_POLL_CRONS", mode="after")
+    @classmethod
+    def parse_semicolon_list(cls, v: Any) -> List[str]:
+        # cron 字串本身含逗號，所以環境變數改用分號分隔
+        if isinstance(v, str):
+            return [x.strip() for x in v.split(";") if x.strip()]
+        return list(v) if v else []
+
     @field_validator("ALLOWED_LINE_USER_IDS", "CORS_ALLOWED_ORIGINS", "BUY_CANDIDATES", mode="after")
     @classmethod
     def parse_str_or_list(cls, v: Any) -> List[str]:

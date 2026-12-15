@@ -137,6 +137,58 @@ investment_assistant/
   * 本地/伺服器 CLI 腳本 `python scripts/send_market_report.py --market us|tw`。
   * 未指定 `market` 時（例如 LINE 輸入「市場報告」）依當下台北時間判斷：14:00 前為美股晨報，之後為台股盤後；此時不做休市檢查，休市日會產出最近一個交易日的報告並標示資料日期。
 
+
+### 6. 股票市場觀察看板（台美股盤後快照＋Podcast 交叉比對）
+> 只整理資訊、輔助追蹤：不連任何券商介面，也沒有任何下單功能。
+
+* **追蹤標的**：光聖 (6442)、台積電 (2330)、納斯達克指數 (^IXIC)、QQQ、SpaceX (SPCX)。名稱、俗稱、同音誤寫與供應鏈關鍵字都在 `app/watch/watchlist.py`，新增標的改這一個檔案即可。
+* **追蹤節目**：股癌、財報狗（RSS 在 `app/watch/feeds.py`）。
+* **兩段式排程**
+  1. **固定盤後**：台股 14:30（週一至五）、美股 06:00（週二至六）抓收盤、漲跌、量、20MA 與近 3 日新聞，寫入 `watch_snapshots`。
+  2. **事件驅動**：依兩個節目的歷史上架時間輪詢 RSS（財報狗週一三五 07:30／09:00；股癌週三六 15:30／16:30／17:30；每天 22:00 補抓）。有新單集才啟動 Cloud Run Job：下載 → faster-whisper 轉錄（免費）→ 逐段比對 → Gemini 整理摘要並剔除同音誤判 → 寫入 `watch_episodes` → LINE 推播。
+* **命中規則**：講到代號、名稱、簡稱或俗稱（如 GG）＝直接命中；只講到供應鏈或題材（如 CPO、CoWoS）＝間接相關；ETF 只認本身，不展開到成分股。
+* **可信度**：逐字對到名稱且該段辨識信心達門檻＝「轉寫可靠」；同音誤寫（如「光生」）或辨識信心偏低＝「AI 推測」。每筆都附原句與時間碼，看板上點時間碼即從那一秒播放原音。Gemini 只能剔除「推測」等級的誤判、不能新增命中，也不能推翻「可靠」命中。
+* **看板網頁**：`/dashboard`，第一次用 `/dashboard?key=<DASHBOARD_KEY>` 開啟，之後記在 Cookie 30 天。未設定 `DASHBOARD_KEY` 時看板關閉。
+
+**正式環境部署**（`<…>` 請換成實際值）：
+```bash
+# 1. 看板密鑰放 Secret Manager，並在主服務 --set-secrets 加上 DASHBOARD_KEY=dashboard-key:latest
+gcloud secrets create dashboard-key --replication-policy=automatic
+python scripts/push_secrets.py --yes
+
+# 2. 建置並建立轉錄 Job（2 vCPU / 4Gi；small 模型轉 50 分鐘音檔約 15 分鐘）
+gcloud builds submit --config=/dev/stdin <<'YAML'
+steps:
+- name: gcr.io/cloud-builders/docker
+  args: [build, -f, Dockerfile.podcast, -t, gcr.io/$PROJECT_ID/podcast-transcribe, .]
+images: [gcr.io/$PROJECT_ID/podcast-transcribe]
+YAML
+gcloud run jobs create podcast-transcribe --region asia-east1 \
+  --image gcr.io/<PROJECT-ID>/podcast-transcribe \
+  --cpu 2 --memory 4Gi --task-timeout 3h --max-retries 0 \
+  --env-vars-file .env.yaml \
+  --set-secrets "GEMINI_API_KEY=gemini-api-key:latest,LINE_CHANNEL_SECRET=line-channel-secret:latest,LINE_CHANNEL_ACCESS_TOKEN=line-channel-access-token:latest,ADMIN_API_KEY=admin-api-key:latest"
+
+# 3. 主服務的服務帳戶要能啟動 Job
+gcloud projects add-iam-policy-binding <PROJECT-ID> \
+  --member="serviceAccount:<PROJECT-NUMBER>-compute@developer.gserviceaccount.com" --role=roles/run.developer
+
+# 4. Cloud Scheduler
+read -s ADMIN_API_KEY
+gcloud scheduler jobs create http watch-tw-snapshot --schedule="30 14 * * 1-5" --time-zone="Asia/Taipei" \
+  --uri="https://<服務網址>/api/trigger/watch-snapshot?market=tw" --http-method=POST --headers="X-API-Key=${ADMIN_API_KEY}"
+gcloud scheduler jobs create http watch-us-snapshot --schedule="0 6 * * 2-6" --time-zone="Asia/Taipei" \
+  --uri="https://<服務網址>/api/trigger/watch-snapshot?market=us" --http-method=POST --headers="X-API-Key=${ADMIN_API_KEY}"
+for S in "statementdog-1|30 7 * * 1,3,5" "statementdog-2|0 9 * * 1,3,5" "gooaye-1|30 15 * * 3,6" \
+         "gooaye-2|30 16 * * 3,6" "gooaye-3|30 17 * * 3,6" "nightly|0 22 * * *"; do
+  gcloud scheduler jobs create http "podcast-poll-${S%%|*}" --schedule="${S#*|}" --time-zone="Asia/Taipei" \
+    --uri="https://<服務網址>/api/trigger/podcast-poll" --http-method=POST --headers="X-API-Key=${ADMIN_API_KEY}"
+done
+```
+首次上線只處理近 7 天的單集（`PODCAST_BACKFILL_DAYS`），更早的標成「未處理」。
+
+本機試跑：`pip install -r requirements-podcast.txt`，`.env` 設 `DASHBOARD_KEY`，啟動後呼叫 `POST /api/trigger/podcast-poll`，轉錄會在背景執行。
+
 ---
 
 ## 快速開始

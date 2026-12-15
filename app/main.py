@@ -21,6 +21,7 @@ from app.services.market_report_service import MarketReportService
 from app.services.industry_report_service import IndustryReportService
 from app.controllers.line_controller import router as line_router
 from app.controllers.api_controller import router as api_router
+from app.controllers.watch_controller import router as watch_router
 
 
 @asynccontextmanager
@@ -96,8 +97,25 @@ async def lifespan(app: FastAPI):
     app.state.line_service = line_service
     app.state.scheduler_service = scheduler_service
 
+    # 看板：台美股盤後快照＋Podcast 交叉比對（只整理資訊，不下單）
+    if settings.WATCH_ENABLED:
+        from app.watch.podcast_pipeline import PodcastPipeline
+        from app.watch.repository import get_watch_repository
+        from app.watch.snapshot_service import SnapshotService
+
+        watch_repo = get_watch_repository()
+        app.state.watch_repo = watch_repo
+        app.state.snapshot_service = SnapshotService(watch_repo, news_service)
+        app.state.podcast_pipeline = PodcastPipeline(repo=watch_repo, line_service=line_service)
+
     # 3. 啟動排程
     scheduler_service.start()
+    if settings.WATCH_ENABLED and settings.ENABLE_SCHEDULER:
+        from app.watch.schedule import register_watch_jobs
+
+        register_watch_jobs(
+            scheduler_service.scheduler, app.state.snapshot_service, app.state.podcast_pipeline
+        )
 
     # 4. 提早喚醒幻覺驗證模型（不阻塞啟動）
     #    min-instances 0 下每次排程掃描都是冷啟動。若等到 13:00 掃描時才載入模型，
@@ -145,6 +163,7 @@ def create_app() -> FastAPI:
     # 註冊路由
     app.include_router(line_router)
     app.include_router(api_router)
+    app.include_router(watch_router)
 
     @app.get("/")
     async def root():
