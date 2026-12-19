@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import time
 from typing import Optional
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request
@@ -43,24 +45,77 @@ def _key_ok(given: Optional[str]) -> bool:
     return bool(settings.DASHBOARD_KEY and given and hmac.compare_digest(given, settings.DASHBOARD_KEY))
 
 
+# --- 簽章連結 -----------------------------------------------------------
+# LINE 會用 App 內建的瀏覽器開連結，它和 Safari／Chrome 不共用 Cookie，
+# 所以推播裡只放 /dashboard（靠 Cookie 登入）在手機上一定會 401。
+# 改成推播時附上「有效期限＋HMAC 簽章」的短期存取碼：
+#   * 推播內容不含 DASHBOARD_KEY 本身，聊天紀錄外流也只在期限內有效
+#   * 開啟後同樣改存 Cookie，並把存取碼從網址拿掉
+ACCESS_TOKEN_DAYS = 7
+COOKIE_DAYS = 30
+
+
+def _sign(exp: int) -> str:
+    msg = f"dashboard:{exp}".encode()
+    return hmac.new(settings.DASHBOARD_KEY.encode(), msg, hashlib.sha256).hexdigest()[:32]
+
+
+def make_access_token(days: int = ACCESS_TOKEN_DAYS, now: Optional[float] = None) -> str:
+    exp = int((now if now is not None else time.time()) + days * 86400)
+    return f"{exp}.{_sign(exp)}"
+
+
+def _token_ok(token: Optional[str], now: Optional[float] = None) -> bool:
+    if not settings.DASHBOARD_KEY or not token or "." not in token:
+        return False
+    exp_s, sig = token.split(".", 1)
+    if not exp_s.isdigit() or int(exp_s) < (now if now is not None else time.time()):
+        return False
+    return hmac.compare_digest(sig, _sign(int(exp_s)))
+
+
+def build_dashboard_link(base_url: str, anchor: str = "") -> str:
+    """給推播用的看板連結：帶短期存取碼，手機上的 LINE 內建瀏覽器也能直接開。"""
+    if not base_url or not settings.DASHBOARD_KEY:
+        return ""
+    url = f"{base_url.rstrip('/')}/dashboard?t={make_access_token()}"
+    return f"{url}#{anchor}" if anchor else url
+
+
+_DENIED_HTML = """<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>看板需要登入</title></head>
+<body style="font-family:-apple-system,'PingFang TC',sans-serif;padding:24px;line-height:1.6">
+<h2>看板需要登入</h2>
+<p>這個連結已過期，或這個瀏覽器還沒登入過看板。</p>
+<p>請改用最新一則 LINE 推播裡的連結，或用 .env 裡的 DASHBOARD_URL 開啟。</p>
+</body></html>"""
+
+
 @router.get("/dashboard", response_class=HTMLResponse)
-async def dashboard(request: Request, key: Optional[str] = None, dash_key: Optional[str] = Cookie(None)):
-    """看板網頁。第一次用 /dashboard?key=... 開啟，之後記在 Cookie（30 天）。"""
+async def dashboard(
+    request: Request,
+    key: Optional[str] = None,
+    t: Optional[str] = None,
+    dash_key: Optional[str] = Cookie(None),
+):
+    """看板網頁。用 ?key=<DASHBOARD_KEY> 或推播裡的 ?t=<存取碼> 開啟，之後記在 Cookie 30 天。"""
     _require_services(request)
     if not settings.DASHBOARD_KEY:
         raise HTTPException(status_code=503, detail="DASHBOARD_KEY is not configured")
-    if key is not None:
-        if not _key_ok(key):
-            raise HTTPException(status_code=401, detail="Invalid key")
-        # 把密鑰從網址拿掉，避免留在瀏覽紀錄或被分享出去
+    if key is not None or t is not None:
+        if not (_key_ok(key) or _token_ok(t)):
+            return HTMLResponse(_DENIED_HTML, status_code=401)
+        # 把密鑰或存取碼從網址拿掉，避免留在瀏覽紀錄或被分享出去；
+        # 網址的 #片段 瀏覽器會自動沿用，所以仍會捲到對應單集
         resp = RedirectResponse(url="/dashboard", status_code=303)
         resp.set_cookie(
-            COOKIE_NAME, key, max_age=30 * 86400, httponly=True,
+            COOKIE_NAME, make_access_token(days=COOKIE_DAYS), max_age=COOKIE_DAYS * 86400, httponly=True,
             secure=settings.APP_ENV.lower() == "production", samesite="lax",
         )
         return resp
-    if not _key_ok(dash_key):
-        raise HTTPException(status_code=401, detail="請用 /dashboard?key=<DASHBOARD_KEY> 開啟")
+    # Cookie 存的是簽章存取碼；舊版存的是原始密鑰，也繼續接受
+    if not (_token_ok(dash_key) or _key_ok(dash_key)):
+        return HTMLResponse(_DENIED_HTML, status_code=401)
 
     repo = request.app.state.watch_repo
     snapshots = await repo.latest_snapshots()

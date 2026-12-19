@@ -148,7 +148,7 @@ investment_assistant/
   2. **事件驅動**：依兩個節目的歷史上架時間輪詢 RSS（財報狗週一三五 07:30／09:00；股癌週三六 15:30／16:30／17:30；每天 22:00 補抓）。有新單集才啟動 Cloud Run Job：下載 → faster-whisper 轉錄（免費）→ 逐段比對 → Gemini 整理摘要並剔除同音誤判 → 寫入 `watch_episodes` → LINE 推播。
 * **命中規則**：講到代號、名稱、簡稱或俗稱（如 GG）＝直接命中；只講到供應鏈或題材（如 CPO、CoWoS）＝間接相關；ETF 只認本身，不展開到成分股。
 * **可信度**：逐字對到名稱且該段辨識信心達門檻＝「轉寫可靠」；同音誤寫（如「光生」）或辨識信心偏低＝「AI 推測」。每筆都附原句與時間碼，看板上點時間碼即從那一秒播放原音。Gemini 只能剔除「推測」等級的誤判、不能新增命中，也不能推翻「可靠」命中。
-* **看板網頁**：`/dashboard`，第一次用 `/dashboard?key=<DASHBOARD_KEY>` 開啟，之後記在 Cookie 30 天。未設定 `DASHBOARD_KEY` 時看板關閉。
+* **看板網頁**：`/dashboard`，第一次用 `/dashboard?key=<DASHBOARD_KEY>` 開啟，之後記在 Cookie 30 天。LINE 推播裡的連結帶 7 天有效的簽章存取碼（`?t=`，不含密鑰本身），因為 LINE 內建瀏覽器不共用 Safari／Chrome 的 Cookie。未設定 `DASHBOARD_KEY` 時看板關閉。
 
 **正式環境部署**（`<…>` 請換成實際值）：
 ```bash

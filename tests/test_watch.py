@@ -295,3 +295,44 @@ def test_no_order_execution_code_in_watch_module():
     src = "".join(p.read_text(encoding="utf-8") for p in pathlib.Path("app/watch").glob("*.py"))
     for word in ("place_order", "submit_order", "broker", "Shioaji", "fugle_trade"):
         assert word not in src
+
+
+def test_line_link_opens_without_existing_cookie(tmp_path, monkeypatch):
+    """LINE 內建瀏覽器沒有 Safari 的 Cookie：推播連結本身就要能登入。"""
+    from app.controllers.watch_controller import build_dashboard_link
+
+    c = _client(tmp_path, monkeypatch)
+    link = build_dashboard_link("https://svc.example", "ep-abc")
+    assert link.startswith("https://svc.example/dashboard?t=") and link.endswith("#ep-abc")
+    assert "secret" not in link                     # 推播內容不含密鑰本身
+    path = link.replace("https://svc.example", "").split("#")[0]
+    r = c.get(path, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/dashboard"
+    assert "secret" not in r.headers["set-cookie"]  # Cookie 也不存原始密鑰
+    r = c.get("/dashboard")                         # 沿用剛設定的 Cookie
+    assert r.status_code == 200 and "台積電" in r.text
+
+
+def test_expired_or_forged_token_rejected(tmp_path, monkeypatch):
+    import time
+
+    from app.controllers.watch_controller import make_access_token
+
+    c = _client(tmp_path, monkeypatch)
+    expired = make_access_token(days=7, now=time.time() - 8 * 86400)
+    assert c.get(f"/dashboard?t={expired}").status_code == 401
+    exp = int(time.time()) + 86400
+    assert c.get(f"/dashboard?t={exp}.{'0' * 32}").status_code == 401
+    r = c.get("/dashboard?t=garbage")
+    assert r.status_code == 401 and "看板需要登入" in r.text
+
+
+def test_line_message_link_uses_signed_token(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "DASHBOARD_KEY", "secret")
+    monkeypatch.setattr(settings, "SERVICE_BASE_URL", "https://svc.example")
+    line = FakeLine()
+    pipe = PodcastPipeline(JsonWatchRepository(str(tmp_path / "w.json")), line_service=line)
+    m = Mention(episode_id="ep1", target_key="2330", target_name="台積電", relation="direct",
+                confidence="reliable", matched_term="台積電", start=10, quote="q")
+    asyncio.run(pipe._notify(_episode(), [m]))
+    assert "https://svc.example/dashboard?t=" in line.sent[0] and "#ep-ep1" in line.sent[0]

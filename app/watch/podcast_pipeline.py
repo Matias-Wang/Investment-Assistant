@@ -214,8 +214,9 @@ class PodcastPipeline:
     async def _notify(self, ep: Episode, mentions: List[Mention]) -> None:
         if not self.line_service:
             return
-        base = settings.SERVICE_BASE_URL.rstrip("/")
-        url = f"{base}/dashboard#ep-{ep.id}" if base else ""
+        from app.controllers.watch_controller import build_dashboard_link
+
+        url = build_dashboard_link(settings.SERVICE_BASE_URL, f"ep-{ep.id}")
         try:
             await self.line_service.push_text(build_line_message(ep, mentions, url))
         except Exception as e:
