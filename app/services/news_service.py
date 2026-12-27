@@ -11,6 +11,7 @@ from app.models.domain import NewsItem
 from app.core.config import settings
 from app.core.logging import logger
 from app.core.retry import with_retry, with_async_retry
+from app.core.ticker import to_yf_symbol
 
 
 def sanitize_news_field(value: str) -> str:
@@ -119,9 +120,7 @@ class NewsService:
     def fetch_yfinance_news(self, ticker: str, asset_type: str = "tw_stock") -> List[NewsItem]:
         """從 yfinance 取得最新相關新聞"""
         items: List[NewsItem] = []
-        symbol = ticker.strip().upper()
-        if asset_type == "tw_stock" and "." not in symbol:
-            symbol = f"{symbol}.TW"
+        symbol = to_yf_symbol(ticker, asset_type)
 
         try:
             t = yf.Ticker(symbol)

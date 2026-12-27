@@ -1,7 +1,9 @@
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Dict, Optional, List
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+from app.core.ticker import is_us_ticker
 
 
 class SystemConfig(BaseModel):
@@ -36,6 +38,18 @@ class PortfolioItem(BaseModel):
     last_alert_type: Optional[str] = Field(default=None, description="前次觸發之警示類型 ('TAKE_PROFIT', 'STOP_LOSS' 或 'PROFIT_ALERT')")
     last_alert_at: Optional[str] = Field(default=None, description="前次觸發警示之 ISO 8601 時間戳記")
     version: int = Field(default=1, description="樂觀鎖版本號")
+
+    @model_validator(mode="after")
+    def _fix_us_market(self) -> "PortfolioItem":
+        """美股代號不可能是台股：校正市場與幣別。
+
+        LINE 記帳不帶市場資訊，QQQ 曾被存成台股／台幣，導致抓不到報價、損益恆為 0。
+        放在模型層，新記錄與資料庫中既有的錯誤記錄（讀出時）都會一併校正。
+        """
+        if self.asset_type == "tw_stock" and is_us_ticker(self.ticker):
+            self.asset_type = "us_stock"
+            self.currency = "USD"
+        return self
 
 
 class PositionValuation(BaseModel):
