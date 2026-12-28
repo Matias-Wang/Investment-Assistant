@@ -348,3 +348,28 @@ async def test_non_buy_decision_skips_verification(monkeypatch):
     llm_service.analyze_buy_candidate = MagicMock(return_value=_rec(decision="HOLD"))
     await engine.scan_candidates(candidate_tickers=["2330"])
     verifier.verify.assert_not_called()
+
+
+def test_loads_and_encodes_with_installed_tokenizers(tmp_path, monkeypatch):
+    """以真正安裝的 tokenizers 載入與編碼，不用 stub。
+
+    載入失敗時本層會 fail-open，線上看不出異狀：2026-12-17 起映像裝到 tokenizers 1.x，
+    本層因此失效而未被察覺。這個測試讓不相容的版本在部署前就失敗。
+    """
+    import onnxruntime
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    raw = Tokenizer(models.WordLevel({"[UNK]": 0, "a": 1, "b": 2}, unk_token="[UNK]"))
+    raw.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer_file, model_file = tmp_path / "tokenizer.json", tmp_path / "model.onnx"
+    raw.save(str(tokenizer_file))
+    model_file.write_bytes(b"")
+    monkeypatch.setattr(onnxruntime, "InferenceSession", lambda *a, **k: StubSession(lambda *_: [5.0, 0.0, 0.0]))
+
+    verifier = GroundingVerifier(
+        model_path=str(model_file), tokenizer_path=str(tokenizer_file),
+        label_order="entailment,neutral,contradiction", max_seq_length=8,
+    )
+    assert verifier.warmup(), verifier._load_error
+    assert len(verifier._tokenizer.encode("a " * 50, "b").ids) == 8
+    assert verifier.verify("【新聞 1】a b", ["a"]).verified
