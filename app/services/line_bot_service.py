@@ -380,6 +380,15 @@ class LineBotService:
                 elif not r.is_holdings or not r.rows:
                     problems.append(f"{which}看不出持股資料")
                 else:
+                    # 只記錄各欄位讀到幾列，不記錄持股內容，方便事後查明辨識失敗的原因
+                    logger.info(
+                        f"[HoldingsImport] Image {i}: rows={len(r.rows)}"
+                        f" ticker={sum(bool(x.ticker) for x in r.rows)}"
+                        f" shares={sum(x.shares is not None for x in r.rows)}"
+                        f" average_cost={sum(x.average_cost is not None for x in r.rows)}"
+                        f" total_cost={sum(x.total_cost is not None for x in r.rows)}"
+                        f" cost_labels={sorted({x.cost_label for x in r.rows if x.cost_label})}"
+                    )
                     shots.append(r)
             notice = "".join(f"⚠️ {p}。\n" for p in problems)
             if not shots:
