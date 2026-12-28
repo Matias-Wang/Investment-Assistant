@@ -254,3 +254,14 @@ class MemorySessionRepository(SessionRepository):
         async with self._lock:
             if user_id in self._sessions:
                 del self._sessions[user_id]
+
+    async def update_session(self, user_id, change) -> UserSession:
+        import time
+        async with self._lock:
+            current = self._sessions.get(user_id)
+            if current and time.time() - current.updated_at > self._ttl_seconds:
+                current = None
+            session = change(current.model_copy(deep=True) if current else None)
+            session.updated_at = time.time()
+            self._sessions[user_id] = session
+            return session
