@@ -6,6 +6,7 @@ import yfinance as yf
 import pandas as pd
 from app.core.logging import logger
 from app.core.retry import with_retry
+from app.core.ticker import to_yf_symbol
 
 
 class MarketService:
@@ -25,13 +26,7 @@ class MarketService:
         將台股代號 (如 2330) 轉換為 yfinance 格式 (如 2330.TW 或 2330.TWO)
         若已帶有後綴或為美股則直接回傳
         """
-        ticker = ticker.strip().upper()
-        if "." in ticker:
-            return ticker
-        if asset_type == "tw_stock" or ticker.isdigit():
-            # 預設先使用集中市場 (.TW)
-            return f"{ticker}.TW"
-        return ticker
+        return to_yf_symbol(ticker, asset_type)
 
     @with_retry(max_attempts=3, initial_delay=1.0, backoff_factor=2.0)
     def _fetch_history(self, yf_ticker: str, period: str = "3mo") -> pd.DataFrame:

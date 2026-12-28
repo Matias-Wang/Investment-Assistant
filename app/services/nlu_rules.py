@@ -142,28 +142,38 @@ def _extract_amount(text: str) -> Optional[float]:
 # --- 標的與交易槽位 ----------------------------------------------------------
 
 # 中文與數字都屬於 regex 的 word character，\b 無法辨識「賣出2313」。
+# 台股 ETF 為 00 開頭的 4~6 碼，可帶英文尾碼（0050、00878、00679B）；個股為 4 碼。
+TW_ETF_CODE = r"(?<![A-Za-z0-9.])00\d{2,4}[A-Za-z]?(?![A-Za-z0-9.])"
 TW_CODE = r"(?<![A-Za-z0-9.])\d{4}(?![A-Za-z0-9.])"
 US_SYMBOL = r"\b[A-Z]{2,5}\b"
 # 這些英文詞在訊息中不是股票代號，避免誤判
 US_STOPWORDS = {"AI", "HPC", "ETF", "EPS", "USD", "TWD", "LINE", "OK", "APP", "IT"}
 
 
-def _extract_ticker(text: str) -> Optional[str]:
-    """從文本抽出股票代號：別名 → 4 位數台股代號 → 英文代號。"""
+def _extract_ticker(text: str) -> Tuple[Optional[str], str]:
+    """抽出股票代號，並回傳移除該標的後的文本。
+
+    比對順序：別名 → 台股 ETF 代號 → 4 位數台股代號 → 英文代號。
+    移除標的是為了讓「00878」「元大台灣50」裡的數字不會被當成價格。
+    """
+    def found(ticker: str, start: int, end: int) -> Tuple[str, str]:
+        return ticker, f"{text[:start]} {text[end:]}"
+
     lowered = text.lower()
     for alias in sorted(TICKER_ALIASES, key=len, reverse=True):
-        if alias in text or alias in lowered:
-            return TICKER_ALIASES[alias]
+        pos = lowered.find(alias)
+        if pos >= 0:
+            return found(TICKER_ALIASES[alias], pos, pos + len(alias))
 
-    m = re.search(TW_CODE, text)
+    m = re.search(TW_ETF_CODE, text) or re.search(TW_CODE, text)
     if m:
-        return m.group(0)
+        return found(m.group(0).upper(), *m.span())
 
     for m in re.finditer(US_SYMBOL, text):
         token = m.group(0)
         if token not in US_STOPWORDS:
-            return token
-    return None
+            return found(token, *m.span())
+    return None, text
 
 
 def _extract_shares_and_price(text: str) -> Tuple[Optional[float], Optional[float]]:
@@ -195,12 +205,12 @@ def _extract_shares_and_price(text: str) -> Tuple[Optional[float], Optional[floa
         consumed.append(m.span())
 
     if price is None:
-        # 找出未被股數/價格用掉的裸數字；排除 4 位數代號以免把 2330 當成價格
+        # 找出未被股數/價格用掉的裸數字；「台積電 2330」同時寫名稱與代號時，代號不是價格
         for m in re.finditer(NUM, text):
             if any(start <= m.start() < end for start, end in consumed):
                 continue
             token = m.group(0)
-            if re.fullmatch(r"\d{4}", token) and token in TICKER_ALIASES.values():
+            if token in TICKER_ALIASES.values():
                 continue
             price = float(token)
             break
@@ -263,9 +273,9 @@ class RuleBasedNLU:
 
         # 2. 買入 / 賣出記帳
         if re.search(BUY_VERBS, text) and not re.search(BUY_SCAN_PAT, text):
-            ticker = _extract_ticker(text)
+            ticker, rest = _extract_ticker(text)
             if ticker:
-                shares, price = _extract_shares_and_price(text)
+                shares, price = _extract_shares_and_price(rest)
                 return NLUIntentResult(
                     intent=NLUIntent.RECORD_BUY,
                     confidence=RULE_CONFIDENCE,
@@ -277,9 +287,9 @@ class RuleBasedNLU:
                 )
 
         if re.search(SELL_VERBS, text) and not SELL_CHECK_PAT.search(text):
-            ticker = _extract_ticker(text)
+            ticker, rest = _extract_ticker(text)
             if ticker:
-                shares, price = _extract_shares_and_price(text)
+                shares, price = _extract_shares_and_price(rest)
                 # 說明中允許「賣出 <代號> <股數>」，此格式的裸數字是股數。
                 positional = re.fullmatch(rf"賣出\s+{re.escape(ticker)}\s+({NUM})", text)
                 if positional:

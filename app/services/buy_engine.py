@@ -10,6 +10,7 @@ from app.services.news_filter import NewsRelevanceFilter
 from app.services.grounding_verifier import GroundingVerifier
 from app.core.config import settings
 from app.core.logging import logger
+from app.core.ticker import detect_asset_type
 
 
 class BuyStrategyEngine:
@@ -61,9 +62,7 @@ class BuyStrategyEngine:
         return self.KNOWN_NAMES.get(ticker.upper(), ticker)
 
     def _detect_asset_type(self, ticker: str) -> str:
-        if ticker.isdigit() or ticker.endswith(".TW") or ticker.endswith(".TWO"):
-            return "tw_stock"
-        return "us_stock"
+        return detect_asset_type(ticker)
 
     async def scan_candidates(
         self, candidate_tickers: Optional[List[str]] = None

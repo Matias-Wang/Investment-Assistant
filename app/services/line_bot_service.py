@@ -9,6 +9,7 @@ from linebot.v3.messaging import (
     Configuration,
     ApiClient,
     MessagingApi,
+    MessagingApiBlob,
     ReplyMessageRequest,
     PushMessageRequest,
     TextMessage,
@@ -19,6 +20,7 @@ from linebot.v3.messaging import (
     MessageAction,
 )
 from linebot.v3.webhooks import (
+    ImageMessageContent,
     MessageEvent,
     TextMessageContent,
     PostbackEvent,
@@ -34,6 +36,7 @@ from app.models.slm import NLUIntent, NLUIntentResult
 from app.services.slm_service import SLMService
 from app.services.nlu_rules import RuleBasedNLU
 from app.services.task_dispatcher import TaskDispatcher
+from app.services.holdings_import import HoldingChange, HoldingsImporter, NotHoldingsImage, format_plan
 from app.services.sell_engine import build_no_alert_notice
 from app.repositories.base import ConfigRepository, PortfolioRepository, SessionRepository
 from app.utils.flex_templates import (
@@ -44,6 +47,8 @@ from app.utils.flex_templates import (
     build_market_report_flex_message,
     build_industry_report_flex_message,
 )
+
+CONFIRM_WORDS = ["確認", "OK", "ok", "好"]
 
 
 class LineBotService:
@@ -58,6 +63,7 @@ class LineBotService:
 
     MAX_SESSION_PRICE = 1_000_000
     MAX_SESSION_SHARES = 1_000_000_000
+    IMPORT_CONFIRM_SECONDS = 3600  # 截圖辨識結果的確認期限
 
     def __init__(
         self,
@@ -67,6 +73,7 @@ class LineBotService:
         slm_service: Optional[SLMService] = None,
         rule_nlu: Optional[RuleBasedNLU] = None,
         task_dispatcher: Optional[TaskDispatcher] = None,
+        holdings_importer: Optional[HoldingsImporter] = None,
     ):
         self.config_repo = config_repo
         self.portfolio_repo = portfolio_repo
@@ -76,6 +83,7 @@ class LineBotService:
         self.rule_nlu = rule_nlu or RuleBasedNLU()
         # 耗時工作交由佇列執行；未配置 Cloud Tasks 時自動退回本地背景執行
         self.task_dispatcher = task_dispatcher or TaskDispatcher()
+        self.holdings_importer = holdings_importer or HoldingsImporter(portfolio_repo)
 
         self.channel_secret = settings.LINE_CHANNEL_SECRET
         self.channel_token = settings.LINE_CHANNEL_ACCESS_TOKEN
@@ -146,7 +154,9 @@ class LineBotService:
         except RuntimeError:
             self._send_push_sync(to_user_id, messages)
 
-    async def push_text(self, text: str, target_user_id: Optional[str] = None) -> None:
+    async def push_text(
+        self, text: str, target_user_id: Optional[str] = None, quick_reply: Optional[QuickReply] = None
+    ) -> None:
         """推播純文字訊息，並**等待送出完成**才返回。
 
         與 `push_message` 的差異：後者以 `loop.create_task` 射後不理，若呼叫端
@@ -159,7 +169,7 @@ class LineBotService:
             logger.warning("[LineBotService] Missing token or to_user_id for push text.")
             return
 
-        messages = self._attach_quick_reply([TextMessage(text=text)])
+        messages = self._attach_quick_reply([TextMessage(text=text, quick_reply=quick_reply)])
         await asyncio.to_thread(self._send_push_sync, uid, messages)
 
     async def push_buy_recommendation(
@@ -268,8 +278,96 @@ class LineBotService:
 
             if isinstance(event, MessageEvent) and isinstance(event.message, TextMessageContent):
                 await self._handle_text_message(event, engines_dict)
+            elif isinstance(event, MessageEvent) and isinstance(event.message, ImageMessageContent):
+                await self._handle_image_message(event)
             elif isinstance(event, PostbackEvent):
                 await self._handle_postback_event(event, engines_dict)
+
+    def _confirm_quick_reply(self) -> QuickReply:
+        return QuickReply(items=[
+            QuickReplyItem(action=MessageAction(label="✅ 確認", text="確認")),
+            QuickReplyItem(action=MessageAction(label="❌ 取消", text="取消")),
+        ])
+
+    @with_retry(max_attempts=3, initial_delay=1.0)
+    def _download_image_sync(self, message_id: str) -> bytes:
+        with self._get_api_client() as api_client:
+            return bytes(MessagingApiBlob(api_client).get_message_content(message_id))
+
+    async def _handle_image_message(self, event: MessageEvent) -> None:
+        """收到圖片：視為券商庫存截圖，交由佇列辨識（Gemini 可能超過 LINE 的 5 秒期限）。"""
+        user_id = event.source.user_id
+        if not self._is_user_authorized(user_id):
+            logger.warning(f"[LineBotService] Unauthorized image from {user_id}")
+            self.reply_message(event.reply_token, [TextMessage(text="⛔ 此帳號未獲授權使用本投資助理系統。")])
+            return
+        image_set = event.message.image_set
+        if image_set and (image_set.total or 1) > 1:
+            # 同時處理多張會互相覆蓋待確認內容，因此整組只回覆一次、不辨識
+            if image_set.index == 1:
+                self.reply_message(event.reply_token, [TextMessage(
+                    text="⚠️ 請一次傳一張截圖，確認更新後再傳下一張。這次的圖片都沒有處理。")])
+            return
+        message_id = event.message.id
+        self.reply_message(event.reply_token, [TextMessage(text="📸 收到截圖，正在辨識持股，完成後會列出差異請您確認...")])
+
+        async def _background_import():
+            await self.process_holdings_image(user_id, message_id)
+
+        await self.task_dispatcher.dispatch(
+            "holdings-import", user_id=user_id, fallback=_background_import, extra={"message_id": message_id}
+        )
+
+    async def process_holdings_image(self, user_id: str, message_id: str) -> bool:
+        """下載截圖、辨識並推播差異預覽。只建立待確認狀態，不寫入持股。"""
+        import time
+        if not self._is_user_authorized(user_id):
+            logger.warning(f"[LineBotService] Unauthorized holdings import for {user_id}")
+            return False
+        # 新截圖取代舊的待確認內容；先清掉，避免辨識失敗後「確認」誤套用到上一張
+        pending = await self.session_repo.get_session(user_id)
+        if pending and pending.awaiting_action == "CONFIRM_IMPORT":
+            await self.session_repo.clear_session(user_id)
+        try:
+            image = await asyncio.to_thread(self._download_image_sync, message_id)
+            mime_type = "image/png" if image.startswith(b"\x89PNG") else "image/jpeg"
+            shot = await asyncio.to_thread(self.holdings_importer.read_image, image, mime_type)
+            plan = await self.holdings_importer.build_plan(shot)
+            if plan.changes:
+                await self.session_repo.save_session(UserSession(
+                    user_id=user_id,
+                    awaiting_action="CONFIRM_IMPORT",
+                    extra_data={
+                        "changes": [c.model_dump(mode="json") for c in plan.changes],
+                        "created_at": time.time(),
+                    },
+                ))
+            await self.push_text(
+                format_plan(plan), target_user_id=user_id,
+                quick_reply=self._confirm_quick_reply() if plan.changes else None,
+            )
+            return True
+        except NotHoldingsImage:
+            await self.push_text("⚠️ 這張圖片看不出持股資料，沒有更新任何內容。請傳券商 App 的庫存頁截圖。", target_user_id=user_id)
+        except Exception:
+            logger.exception("[LineBotService] Holdings image import failed")
+            await self.push_text("⚠️ 截圖辨識失敗，沒有更新任何內容，請稍後再傳一次。", target_user_id=user_id)
+        return False
+
+    async def _apply_import_reply(self, reply_token: str, session: UserSession, text: str) -> bool:
+        """處理截圖更新的確認。非「確認」的其他訊息代表放棄，交回一般指令解析。"""
+        import time
+        await self.session_repo.clear_session(session.user_id)
+        if text not in CONFIRM_WORDS:
+            return False
+        if time.time() - session.extra_data.get("created_at", 0) > self.IMPORT_CONFIRM_SECONDS:
+            self.reply_message(reply_token, [TextMessage(text="⌛ 這份截圖辨識結果已超過 1 小時，沒有更新。請重新傳一張截圖。")])
+            return True
+        changes = [HoldingChange(**c) for c in session.extra_data.get("changes", [])]
+        await self.holdings_importer.apply(changes)
+        names = "\n".join(f"• {c.ticker} {c.name}" for c in changes)
+        self.reply_message(reply_token, [TextMessage(text=f"✅ 已更新 {len(changes)} 檔持股：\n{names}")])
+        return True
 
     async def handle_webhook(self, body_str: str, signature: str, engines_dict: Dict[str, Any]) -> None:
         """
@@ -563,6 +661,7 @@ class LineBotService:
                 "• 買入 2330 1050 8 (代號 價格 股數)\n"
                 "• 賣出 2330 1080 4 (代號 價格 股數)\n"
                 "• 賣出 2330 4：省略成交價時，4 代表股數；買入仍需成交價及股數\n"
+                "• 傳一張券商庫存截圖，可一次更新多檔持股（確認後才寫入）\n"
                 "• 或點擊推播卡片之「手動已買入/手動已賣出」按鈕！"
             )
             self.reply_message(reply_token, [TextMessage(text=help_text)])
@@ -839,6 +938,7 @@ class LineBotService:
                 "• 「買入 台積電 1050 8」或「剛在1050買入8股台積電」\n"
                 "• 「賣出 2330 4」（4 是股數）或「賣出4股台積電」\n"
                 "• 買入需提供成交價與股數，不能省略成單一數字\n"
+                "• 傳一張券商庫存截圖，可一次更新多檔持股（確認後才寫入）\n"
                 "• 「設定預算 120000」或「把預算改成12萬」\n"
                 "• 「設定停損 -20%」或「停損改 -20%」\n"
                 "• 「選單」開啟圖文按鈕卡片"
@@ -956,12 +1056,15 @@ class LineBotService:
             self.reply_message(reply_token, [TextMessage(text="❌ 已取消交易記錄操作。")])
             return True
 
+        if session.awaiting_action == "CONFIRM_IMPORT":
+            return await self._apply_import_reply(reply_token, session, text)
+
         if not session.ticker or not re.fullmatch(r"[A-Z0-9.]{1,10}", session.ticker):
             await self.session_repo.clear_session(user_id)
             self.reply_message(reply_token, [TextMessage(text="⚠️ 確認對話缺少有效股票代號，未記錄交易。請重新點擊卡片或輸入完整買賣指令。")])
             return True
 
-        if text in ["確認", "OK", "ok", "好"]:
+        if text in CONFIRM_WORDS:
             ticker = session.ticker
             price = session.default_price or 0.0
             shares = session.default_shares or 0.0

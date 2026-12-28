@@ -15,6 +15,7 @@ from app.core.config import settings
 from app.core.gemini_options import thinking_kwargs
 from app.core.logging import logger
 from app.core.retry import with_retry
+from app.core.ticker import to_yf_symbol
 
 
 @dataclass(frozen=True)
@@ -97,10 +98,7 @@ def strip_holding_contradictions(text: str, moves: List[HoldingMove]) -> str:
 
 
 def holding_yf_symbol(item: PortfolioItem) -> str:
-    symbol = item.ticker.strip().upper()
-    if item.asset_type == "tw_stock" and "." not in symbol:
-        symbol = f"{symbol}.TW"
-    return symbol
+    return to_yf_symbol(item.ticker, item.asset_type)
 
 
 def resolve_market(market: Optional[str] = None) -> str:
