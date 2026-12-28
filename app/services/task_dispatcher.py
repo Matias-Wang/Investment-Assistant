@@ -22,7 +22,7 @@ Cloud Run「僅於處理請求時分配 CPU」的模式下不可靠：回應送�
 from __future__ import annotations
 
 import asyncio
-from typing import Awaitable, Callable, Optional
+from typing import Awaitable, Callable, Dict, Optional
 from urllib.parse import urlencode
 
 from app.core.config import settings
@@ -34,6 +34,7 @@ JOB_PATHS = {
     "sell-check": "/api/trigger/sell-check",
     "market-report": "/api/trigger/market-report",
     "industry-report": "/api/trigger/industry-report",
+    "holdings-import": "/api/trigger/holdings-import",
 }
 
 
@@ -66,8 +67,8 @@ class TaskDispatcher:
             self.service_base_url and self.queue_name and self.queue_location and self.project_id
         )
 
-    def _build_url(self, job: str, user_id: Optional[str]) -> str:
-        params = {"push": "true"}
+    def _build_url(self, job: str, user_id: Optional[str], extra: Optional[Dict[str, str]] = None) -> str:
+        params = {"push": "true", **(extra or {})}
         if user_id:
             params["user_id"] = user_id
         return f"{self.service_base_url}{JOB_PATHS[job]}?{urlencode(params)}"
@@ -77,12 +78,14 @@ class TaskDispatcher:
         job: str,
         user_id: Optional[str] = None,
         fallback: Optional[Callable[[], Awaitable[None]]] = None,
+        extra: Optional[Dict[str, str]] = None,
     ) -> bool:
         """派送工作。
 
         回傳 True 代表已成功交給 Cloud Tasks；False 代表改用本地背景執行
         （本機開發，或派送失敗後的降級）。
 
+        `extra` 為要附加在觸發網址上的查詢參數。
         `fallback` 為未配置 Cloud Tasks 時要在本地執行的協程工廠。
         """
         if job not in JOB_PATHS:
@@ -94,7 +97,7 @@ class TaskDispatcher:
             return False
 
         try:
-            await asyncio.to_thread(self._enqueue, job, user_id)
+            await asyncio.to_thread(self._enqueue, job, user_id, extra)
             logger.info(f"[TaskDispatcher] 已派送至 Cloud Tasks：{job}")
             return True
         except Exception as e:
@@ -104,7 +107,7 @@ class TaskDispatcher:
             self._run_locally(fallback)
             return False
 
-    def _enqueue(self, job: str, user_id: Optional[str]) -> None:
+    def _enqueue(self, job: str, user_id: Optional[str], extra: Optional[Dict[str, str]] = None) -> None:
         """同步呼叫 Cloud Tasks API（由 to_thread 包裝，避免阻塞事件迴圈）。"""
         from google.cloud import tasks_v2
 
@@ -113,7 +116,7 @@ class TaskDispatcher:
         task = {
             "http_request": {
                 "http_method": tasks_v2.HttpMethod.POST,
-                "url": self._build_url(job, user_id),
+                "url": self._build_url(job, user_id, extra),
                 "headers": {"X-API-Key": self.api_key},
             }
         }

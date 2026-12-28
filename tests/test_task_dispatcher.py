@@ -107,7 +107,7 @@ async def test_configured_enqueues_without_running_fallback():
         used_queue = await d.dispatch("sell-check", user_id="U2", fallback=work)
 
     assert used_queue is True
-    enqueue.assert_called_once_with("sell-check", "U2")
+    enqueue.assert_called_once_with("sell-check", "U2", None)
     await asyncio.sleep(0)
     assert ran is False, "已交給佇列就不該同時在本地跑一次，否則會重複執行"
 
