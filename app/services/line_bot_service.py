@@ -2,7 +2,7 @@ import re
 import urllib.parse
 import asyncio
 import math
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 from linebot.v3 import WebhookParser
 from linebot.v3.exceptions import InvalidSignatureError
 from linebot.v3.messaging import (
@@ -36,7 +36,7 @@ from app.models.slm import NLUIntent, NLUIntentResult
 from app.services.slm_service import SLMService
 from app.services.nlu_rules import RuleBasedNLU
 from app.services.task_dispatcher import TaskDispatcher
-from app.services.holdings_import import HoldingChange, HoldingsImporter, NotHoldingsImage, format_plan
+from app.services.holdings_import import HoldingChange, HoldingsImporter, HoldingsScreenshot, format_plan
 from app.services.sell_engine import build_no_alert_notice
 from app.repositories.base import ConfigRepository, PortfolioRepository, SessionRepository
 from app.utils.flex_templates import (
@@ -63,6 +63,7 @@ class LineBotService:
 
     MAX_SESSION_PRICE = 1_000_000
     MAX_SESSION_SHARES = 1_000_000_000
+    MAX_IMPORT_IMAGES = 10
     IMPORT_CONFIRM_SECONDS = 3600  # 截圖辨識結果的確認期限
 
     def __init__(
@@ -302,56 +303,134 @@ class LineBotService:
             self.reply_message(event.reply_token, [TextMessage(text="⛔ 此帳號未獲授權使用本投資助理系統。")])
             return
         image_set = event.message.image_set
-        if image_set and (image_set.total or 1) > 1:
-            # 同時處理多張會互相覆蓋待確認內容，因此整組只回覆一次、不辨識
+        total = (image_set.total or 1) if image_set else 1
+        if total > self.MAX_IMPORT_IMAGES:
             if image_set.index == 1:
                 self.reply_message(event.reply_token, [TextMessage(
-                    text="⚠️ 請一次傳一張截圖，確認更新後再傳下一張。這次的圖片都沒有處理。")])
+                    text=f"⚠️ 一次最多 {self.MAX_IMPORT_IMAGES} 張截圖，請分批傳送。這次的圖片都沒有處理。")])
             return
-        message_id = event.message.id
-        self.reply_message(event.reply_token, [TextMessage(text="📸 收到截圖，正在辨識持股，完成後會列出差異請您確認...")])
+
+        message_ids = [event.message.id]
+        if total > 1:
+            # 同時選取的多張圖片會各自送來一個事件，順序不固定，收齊後才一起辨識
+            message_ids, is_first = await self._collect_image(user_id, image_set, event.message.id)
+            if is_first:
+                self.reply_message(event.reply_token, [TextMessage(
+                    text=f"📸 收到 {total} 張截圖，會合併辨識，完成後列出差異請您確認...")])
+            if not message_ids:
+                return
+        else:
+            self.reply_message(event.reply_token, [TextMessage(text="📸 收到截圖，正在辨識持股，完成後會列出差異請您確認...")])
 
         async def _background_import():
-            await self.process_holdings_image(user_id, message_id)
+            await self.process_holdings_images(user_id, message_ids)
 
         await self.task_dispatcher.dispatch(
-            "holdings-import", user_id=user_id, fallback=_background_import, extra={"message_id": message_id}
+            "holdings-import", user_id=user_id, fallback=_background_import,
+            extra={"message_ids": ",".join(message_ids)},
         )
 
-    async def process_holdings_image(self, user_id: str, message_id: str) -> bool:
-        """下載截圖、辨識並推播差異預覽。只建立待確認狀態，不寫入持股。"""
+    async def _collect_image(self, user_id: str, image_set: Any, message_id: str) -> Tuple[List[str], bool]:
+        """登記整組中的一張，回傳（到齊時的全部圖片 id，否則為空；是否為最先到的一張）。"""
+        key = f"{user_id}:images:{image_set.id}"
+        state = {"complete": False, "first": False}
+
+        def add(current: Optional[UserSession]) -> UserSession:
+            session = current or UserSession(user_id=key)
+            images = session.extra_data.setdefault("images", {})
+            state["first"] = not images
+            is_new = message_id not in images
+            images[message_id] = image_set.index or 0
+            state["complete"] = is_new and len(images) == image_set.total
+            return session
+
+        session = await self.session_repo.update_session(key, add)
+        if not state["complete"]:
+            return [], state["first"]
+        await self.session_repo.clear_session(key)
+        images = session.extra_data["images"]
+        return sorted(images, key=images.get), state["first"]
+
+    async def _read_holdings_image(self, message_id: str) -> HoldingsScreenshot:
+        image = await asyncio.to_thread(self._download_image_sync, message_id)
+        mime_type = "image/png" if image.startswith(b"\x89PNG") else "image/jpeg"
+        return await asyncio.to_thread(self.holdings_importer.read_image, image, mime_type)
+
+    async def process_holdings_images(self, user_id: str, message_ids: List[str]) -> bool:
+        """下載並辨識截圖，與先前尚未確認的截圖合併後推播差異預覽。只建立待確認狀態，不寫入持股。"""
         import time
         if not self._is_user_authorized(user_id):
             logger.warning(f"[LineBotService] Unauthorized holdings import for {user_id}")
             return False
-        # 新截圖取代舊的待確認內容；先清掉，避免辨識失敗後「確認」誤套用到上一張
-        pending = await self.session_repo.get_session(user_id)
-        if pending and pending.awaiting_action == "CONFIRM_IMPORT":
-            await self.session_repo.clear_session(user_id)
         try:
-            image = await asyncio.to_thread(self._download_image_sync, message_id)
-            mime_type = "image/png" if image.startswith(b"\x89PNG") else "image/jpeg"
-            shot = await asyncio.to_thread(self.holdings_importer.read_image, image, mime_type)
-            plan = await self.holdings_importer.build_plan(shot)
-            if plan.changes:
-                await self.session_repo.save_session(UserSession(
-                    user_id=user_id,
-                    awaiting_action="CONFIRM_IMPORT",
-                    extra_data={
-                        "changes": [c.model_dump(mode="json") for c in plan.changes],
-                        "created_at": time.time(),
-                    },
-                ))
+            semaphore = asyncio.Semaphore(3)  # 避免同時送出過多 Gemini 請求而被限流
+
+            async def read(message_id: str) -> HoldingsScreenshot:
+                async with semaphore:
+                    return await self._read_holdings_image(message_id)
+
+            results = await asyncio.gather(*(read(m) for m in message_ids), return_exceptions=True)
+            shots: List[HoldingsScreenshot] = []
+            problems: List[str] = []
+            for i, r in enumerate(results, 1):
+                which = f"第 {i} 張" if len(results) > 1 else "這張截圖"
+                if isinstance(r, BaseException):
+                    logger.error(f"[LineBotService] Holdings image {i} failed: {r!r}")
+                    problems.append(f"{which}辨識失敗，請稍後再傳一次")
+                elif not r.is_holdings or not r.rows:
+                    problems.append(f"{which}看不出持股資料")
+                else:
+                    shots.append(r)
+            notice = "".join(f"⚠️ {p}。\n" for p in problems)
+            if not shots:
+                await self.push_text(
+                    f"{notice}\n沒有更新任何內容。如果先前有待確認的截圖，仍可回覆「確認」或「取消」。",
+                    target_user_id=user_id)
+                return False
+
+            def is_pending(s: Optional[UserSession]) -> bool:
+                return bool(s and s.awaiting_action == "CONFIRM_IMPORT"
+                            and time.time() - s.extra_data.get("created_at", 0) <= self.IMPORT_CONFIRM_SECONDS)
+
+            def add_shots(current: Optional[UserSession]) -> UserSession:
+                session = current if is_pending(current) else UserSession(
+                    user_id=user_id, awaiting_action="CONFIRM_IMPORT")
+                session.extra_data["shots"] = session.extra_data.get("shots", []) + [
+                    s.model_dump(mode="json") for s in shots]
+                session.extra_data["created_at"] = time.time()
+                return session
+
+            session = await self.session_repo.update_session(user_id, add_shots)
+            all_shots = session.extra_data["shots"]
+            plan = await self.holdings_importer.build_plan([HoldingsScreenshot(**s) for s in all_shots])
+
+            superseded = False
+
+            def set_changes(current: Optional[UserSession]) -> UserSession:
+                nonlocal superseded
+                # 計算期間又有新截圖加入（或已被取消）時，不可用較舊的結果覆寫
+                superseded = not is_pending(current) or current.extra_data.get("shots") != all_shots
+                if superseded:
+                    return current or UserSession(user_id=user_id)
+                current.extra_data["changes"] = [c.model_dump(mode="json") for c in plan.changes]
+                return current
+
+            await self.session_repo.update_session(user_id, set_changes)
+            if superseded:
+                logger.info("[LineBotService] Holdings import superseded by newer images or reply")
+                if notice:
+                    await self.push_text(notice.strip(), target_user_id=user_id)
+                return True
+            if len(all_shots) > 1:
+                notice += f"🖼️ 已合併 {len(all_shots)} 張截圖。\n"
             await self.push_text(
-                format_plan(plan), target_user_id=user_id,
+                notice + format_plan(plan), target_user_id=user_id,
                 quick_reply=self._confirm_quick_reply() if plan.changes else None,
             )
             return True
-        except NotHoldingsImage:
-            await self.push_text("⚠️ 這張圖片看不出持股資料，沒有更新任何內容。請傳券商 App 的庫存頁截圖。", target_user_id=user_id)
         except Exception:
             logger.exception("[LineBotService] Holdings image import failed")
-            await self.push_text("⚠️ 截圖辨識失敗，沒有更新任何內容，請稍後再傳一次。", target_user_id=user_id)
+            await self.push_text("⚠️ 截圖處理失敗，沒有更新任何內容。請先回覆「取消」，再重新傳送。", target_user_id=user_id)
         return False
 
     async def _apply_import_reply(self, reply_token: str, session: UserSession, text: str) -> bool:
@@ -364,6 +443,9 @@ class LineBotService:
             self.reply_message(reply_token, [TextMessage(text="⌛ 這份截圖辨識結果已超過 1 小時，沒有更新。請重新傳一張截圖。")])
             return True
         changes = [HoldingChange(**c) for c in session.extra_data.get("changes", [])]
+        if not changes:
+            self.reply_message(reply_token, [TextMessage(text="ℹ️ 沒有需要更新的持股。如果截圖還在辨識，請重新傳送並等差異列出後再確認。")])
+            return True
         await self.holdings_importer.apply(changes)
         names = "\n".join(f"• {c.ticker} {c.name}" for c in changes)
         self.reply_message(reply_token, [TextMessage(text=f"✅ 已更新 {len(changes)} 檔持股：\n{names}")])
@@ -661,7 +743,7 @@ class LineBotService:
                 "• 買入 2330 1050 8 (代號 價格 股數)\n"
                 "• 賣出 2330 1080 4 (代號 價格 股數)\n"
                 "• 賣出 2330 4：省略成交價時，4 代表股數；買入仍需成交價及股數\n"
-                "• 傳一張券商庫存截圖，可一次更新多檔持股（確認後才寫入）\n"
+                "• 傳券商庫存截圖（可一次多張），一次更新多檔持股（確認後才寫入）\n"
                 "• 或點擊推播卡片之「手動已買入/手動已賣出」按鈕！"
             )
             self.reply_message(reply_token, [TextMessage(text=help_text)])
@@ -938,7 +1020,7 @@ class LineBotService:
                 "• 「買入 台積電 1050 8」或「剛在1050買入8股台積電」\n"
                 "• 「賣出 2330 4」（4 是股數）或「賣出4股台積電」\n"
                 "• 買入需提供成交價與股數，不能省略成單一數字\n"
-                "• 傳一張券商庫存截圖，可一次更新多檔持股（確認後才寫入）\n"
+                "• 傳券商庫存截圖（可一次多張），一次更新多檔持股（確認後才寫入）\n"
                 "• 「設定預算 120000」或「把預算改成12萬」\n"
                 "• 「設定停損 -20%」或「停損改 -20%」\n"
                 "• 「選單」開啟圖文按鈕卡片"

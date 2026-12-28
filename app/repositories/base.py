@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import List, Optional, Any
+from typing import Callable, List, Optional, Any
 from app.models.domain import SystemConfig, PortfolioItem
 from app.models.line import UserSession
 
@@ -83,4 +83,14 @@ class SessionRepository(ABC):
 
     @abstractmethod
     async def clear_session(self, user_id: str) -> None:
+        pass
+
+    @abstractmethod
+    async def update_session(
+        self, user_id: str, change: Callable[[Optional[UserSession]], UserSession]
+    ) -> UserSession:
+        """以交易方式讀取並改寫對話狀態，避免多張圖片同時處理時互相覆蓋。
+
+        `change` 收到目前狀態（可能為 None）並回傳新狀態；交易重試時會被多次呼叫。
+        """
         pass

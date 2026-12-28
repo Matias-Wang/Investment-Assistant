@@ -277,3 +277,15 @@ class FirestoreSessionRepository(FirestoreBase, SessionRepository):
         except Exception as e:
             logger.error(f"[FirestoreSessionRepository] clear_session error: {e}")
             raise
+
+    async def update_session(self, user_id, change) -> UserSession:
+        doc_ref = self.db.collection(self.collection).document(user_id)
+
+        @async_transactional
+        async def _update_in_tx(tx) -> UserSession:
+            doc = await doc_ref.get(transaction=tx)
+            session = change(UserSession(**doc.to_dict()) if doc.exists else None)
+            tx.set(doc_ref, session.model_dump(mode="json"))
+            return session
+
+        return await _update_in_tx(self.db.transaction())

@@ -242,10 +242,12 @@ async def trigger_industry_report(
 async def trigger_holdings_import(
     request: Request,
     user_id: str,
-    message_id: str = Query(..., pattern=r"^\d{1,30}$"),
+    message_ids: str = Query(..., pattern=r"^\d{1,30}(,\d{1,30}){0,9}$"),
 ):
     """辨識使用者傳到 LINE 的庫存截圖並推播差異預覽（不寫入，待使用者回覆「確認」）。
 
     失敗時已推播原因給使用者，故仍回 200，避免 Cloud Tasks 重試造成重複通知。
     """
-    return {"recognized": await request.app.state.line_service.process_holdings_image(user_id, message_id)}
+    return {"recognized": await request.app.state.line_service.process_holdings_images(
+        user_id, message_ids.split(",")
+    )}

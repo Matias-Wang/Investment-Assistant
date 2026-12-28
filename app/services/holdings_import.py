@@ -2,6 +2,8 @@
 
 分工：Gemini 只負責把圖片上的字讀成表格；代號查核、張換算股、差異比對與寫入
 全部由程式處理，且一律先給使用者看過差異、回覆「確認」後才寫入。
+多張截圖合併計算：內容完全相同的列視為捲動重疊，只算一次；同一檔數字不同則視為
+不同券商或整股／零股，予以相加。
 截圖上沒有出現的持股一律不動（可能只截到一部分），賣光的標的需另外回報賣出。
 """
 
@@ -10,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Dict, List, Literal, Optional
@@ -84,9 +88,26 @@ class HoldingChange(BaseModel):
 class ImportPlan(BaseModel):
     changes: List[HoldingChange] = Field(default_factory=list)
     unchanged: List[str] = Field(default_factory=list)
+    overlapped: List[str] = Field(default_factory=list, description="多張截圖重複出現、只算一次的持股")
     skipped: List[str] = Field(default_factory=list, description="無法處理的列與原因")
     unit_assumed: List[str] = Field(default_factory=list, description="截圖沒標示單位、以股計算的列")
     not_in_image: List[str] = Field(default_factory=list, description="系統有、截圖沒有的持股")
+
+
+@dataclass
+class _Entry:
+    """已對應到代號的一列；shares 或 cost 為 None 代表截圖上讀不到。"""
+    image: int
+    ticker: str
+    label: str
+    name: Optional[str]
+    shares: Optional[Decimal]
+    cost: Optional[Decimal]
+    unit_missing: bool
+
+    @property
+    def complete(self) -> bool:
+        return self.shares is not None and self.cost is not None
 
 
 class NotHoldingsImage(Exception):
@@ -174,8 +195,75 @@ class HoldingsImporter:
         matches = exact or {code for n, code in known.items() if _same_name(n, name)}
         return matches.pop() if len(matches) == 1 else None
 
-    async def build_plan(self, shot: HoldingsScreenshot) -> ImportPlan:
-        if not shot.is_holdings or not shot.rows:
+    def _parse_rows(
+        self, shots: List[HoldingsScreenshot], holdings: List[PortfolioItem],
+        official: Dict[str, str], plan: ImportPlan,
+    ) -> List[_Entry]:
+        entries: List[_Entry] = []
+        for image, shot in enumerate(shots):
+            for row in shot.rows:
+                label = " ".join(x for x in (row.ticker, row.name) if x) or "（看不清楚的一列）"
+                ticker = (row.ticker or "").strip().upper()
+                if not ticker and row.name:
+                    ticker = self._find_ticker(row.name, holdings, official) or ""
+                if not re.fullmatch(r"[A-Z0-9.]{1,10}", ticker):
+                    plan.skipped.append(f"{label}：認不出代號")
+                    continue
+
+                shares = _dec(row.shares)
+                if shares is not None and row.unit == "張":
+                    shares *= 1000
+                if shares is not None and shares > MAX_SHARES:
+                    shares = None
+                cost = _dec(row.average_cost)
+                if cost is None and shares and _dec(row.total_cost):
+                    cost = _dec(row.total_cost) / shares
+                if is_us_ticker(ticker) and row.currency == "TWD":
+                    cost = None  # 美股成本一律以美元記錄，台幣成本不可直接寫入
+                if cost is not None:
+                    cost = cost.quantize(Decimal("0.0001"), ROUND_HALF_UP) if cost <= MAX_COST else None
+                entries.append(_Entry(
+                    image, ticker, label, row.name, shares, cost,
+                    unit_missing=row.unit is None and not is_us_ticker(ticker),
+                ))
+        return entries
+
+    @staticmethod
+    def _combine_images(entries: List[_Entry], plan: ImportPlan) -> tuple[List[_Entry], bool]:
+        """合併同一檔在各截圖的列，回傳（採用的列, 是否相加了不同截圖的數字）。"""
+        by_image: Dict[int, List[_Entry]] = {}
+        for e in entries:
+            by_image.setdefault(e.image, []).append(e)
+        if len(by_image) == 1:
+            return entries, False
+
+        # 捲動截圖的邊緣常有被切掉的列；同一檔在別張讀得完整時，捨棄殘缺的那列
+        complete_images = {e.image for e in entries if e.complete}
+        kept = {
+            image: [e for e in rows if e.complete or not (complete_images - {image})]
+            for image, rows in by_image.items()
+        }
+        # 相同的列取各張中出現次數的最大值：重疊只算一次，單張內本來就有的重複列則保留
+        counts = {i: Counter((e.shares, e.cost) for e in rows) for i, rows in kept.items()}
+        union: Counter = Counter()
+        for c in counts.values():
+            union |= c
+        if sum(union.values()) < sum(sum(c.values()) for c in counts.values()):
+            plan.overlapped.append(entries[0].label)
+
+        result: List[_Entry] = []
+        remaining = Counter(union)
+        for e in (e for rows in kept.values() for e in rows):
+            if remaining[(e.shares, e.cost)] > 0:
+                remaining[(e.shares, e.cost)] -= 1
+                result.append(e)
+        summed = all(c != union for c in counts.values())
+        return result, summed
+
+    async def build_plan(self, shots: List[HoldingsScreenshot]) -> ImportPlan:
+        """把一張或多張截圖合併成一份待確認的更新。"""
+        shots = [s for s in shots if s.is_holdings and s.rows]
+        if not shots:
             raise NotHoldingsImage()
 
         holdings = await self.portfolio_repo.get_all(status="holding")
@@ -184,67 +272,52 @@ class HoldingsImporter:
         plan = ImportPlan()
         merged: Dict[str, HoldingChange] = {}
         failed: set[str] = set()
-        seen: set[str] = set()
+        by_ticker: Dict[str, List[_Entry]] = {}
+        for e in self._parse_rows(shots, holdings, official, plan):
+            by_ticker.setdefault(e.ticker, []).append(e)
 
-        for row in shot.rows:
-            label = " ".join(x for x in (row.ticker, row.name) if x) or "（看不清楚的一列）"
-            ticker = (row.ticker or "").strip().upper()
-            if not ticker and row.name:
-                ticker = self._find_ticker(row.name, holdings, official) or ""
-            if not re.fullmatch(r"[A-Z0-9.]{1,10}", ticker):
-                plan.skipped.append(f"{label}：認不出代號")
-                continue
-            seen.add(ticker)
+        for ticker, entries in by_ticker.items():
             old = current.get(ticker)
-
-            shares = _dec(row.shares)
-            if shares is None or shares > MAX_SHARES:
-                plan.skipped.append(f"{label}：讀不到股數")
-                failed.add(ticker)
-                continue
-            if row.unit == "張":
-                shares *= 1000
-
-            cost = _dec(row.average_cost)
-            if cost is None and _dec(row.total_cost):
-                cost = _dec(row.total_cost) / shares
-            warnings: List[str] = []
-            if is_us_ticker(ticker) and row.currency == "TWD":
-                cost = None  # 美股成本一律以美元記錄，台幣成本不可直接寫入
-            if cost is None and old:
-                cost = old.average_cost
-                warnings.append("截圖沒有可用的成本，沿用原本成本")
-            if cost is None or cost > MAX_COST:
-                plan.skipped.append(f"{label}：讀不到每股成本" + ("（美股需要美元成本）" if is_us_ticker(ticker) else ""))
-                failed.add(ticker)
-                continue
-            cost = cost.quantize(Decimal("0.0001"), ROUND_HALF_UP)
-
             official_name = official.get(ticker)
-            if official_name and row.name and not _same_name(official_name, row.name):
-                warnings.append(f"代號 {ticker} 是「{official_name}」，與截圖的「{row.name}」不同")
-            if row.unit is None and not is_us_ticker(ticker):
-                plan.unit_assumed.append(label)
-
-            if ticker in merged:
+            entries, summed = self._combine_images(entries, plan)
+            warnings: List[str] = []
+            if summed:
+                warnings.append("在不同截圖的數字不同，已相加（視為不同券商）")
+            shares, amount = Decimal("0"), Decimal("0")
+            for e in entries:
+                if e.shares is None:
+                    plan.skipped.append(f"{e.label}：讀不到股數")
+                    failed.add(ticker)
+                    continue
+                cost = e.cost
+                if cost is None and old:
+                    cost = old.average_cost
+                    warnings.append("截圖沒有可用的成本，沿用原本成本")
+                if cost is None:
+                    plan.skipped.append(
+                        f"{e.label}：讀不到每股成本" + ("（美股需要美元成本）" if is_us_ticker(ticker) else ""))
+                    failed.add(ticker)
+                    continue
+                if official_name and e.name and not _same_name(official_name, e.name):
+                    warnings.append(f"代號 {ticker} 是「{official_name}」，與截圖的「{e.name}」不同")
+                if e.unit_missing:
+                    plan.unit_assumed.append(e.label)
                 # 同一檔分成多列（例如整股與零股）：合併股數，成本取加權平均
-                m = merged[ticker]
-                total = m.shares + shares
-                m.average_cost = ((m.shares * m.average_cost + shares * cost) / total).quantize(
-                    Decimal("0.0001"), ROUND_HALF_UP)
-                m.shares = total
-                m.warnings += [w for w in warnings if w not in m.warnings]
+                shares += e.shares
+                amount += e.shares * cost
+            if not shares:
                 continue
 
             old_name = old.name if old and old.name != ticker else None
+            row_name = next((e.name for e in entries if e.name), None)
             merged[ticker] = HoldingChange(
                 ticker=ticker,
-                name=old_name or official_name or row.name or ticker,
+                name=old_name or official_name or row_name or ticker,
                 shares=shares,
-                average_cost=cost,
+                average_cost=(amount / shares).quantize(Decimal("0.0001"), ROUND_HALF_UP),
                 old_shares=old.shares if old else None,
                 old_cost=old.average_cost if old else None,
-                warnings=warnings,
+                warnings=list(dict.fromkeys(warnings)),
             )
 
         for ticker, c in merged.items():
@@ -261,7 +334,9 @@ class HoldingsImporter:
                 c.warnings.append("成本變動超過 20%")
             plan.changes.append(c)
 
-        plan.not_in_image = [f"{h.ticker} {h.name}" for h in holdings if h.ticker not in seen]
+        plan.not_in_image = [f"{h.ticker} {h.name}" for h in holdings if h.ticker not in by_ticker]
+        plan.skipped = list(dict.fromkeys(plan.skipped))
+        plan.unit_assumed = list(dict.fromkeys(plan.unit_assumed))
         return plan
 
     # --- 3. 寫入 (使用者確認後) -------------------------------------------
@@ -301,6 +376,8 @@ def format_plan(plan: ImportPlan) -> str:
             lines += [f"⚠️ {w}" for w in c.warnings]
     else:
         lines.append("📸 截圖辨識完成，沒有需要更新的持股。")
+    if plan.overlapped:
+        lines.append("\n多張截圖重複出現，只算一次：" + "、".join(plan.overlapped))
     if plan.unchanged:
         lines.append("\n沒有變動：" + "、".join(plan.unchanged))
     if plan.skipped:
@@ -310,6 +387,7 @@ def format_plan(plan: ImportPlan) -> str:
     if plan.not_in_image:
         lines.append("\n截圖上沒有，維持原狀：" + "、".join(plan.not_in_image))
     if plan.changes:
-        lines.append("\n👉 核對無誤請回覆「確認」，不更新請回覆「取消」。尚未寫入任何資料。")
+        lines.append("\n👉 核對無誤請回覆「確認」。還有其他截圖可以直接再傳，會合併計算；"
+                     "讀錯請先回覆「取消」再重傳。尚未寫入任何資料。")
     text = "\n".join(lines)
     return text if len(text) <= 4900 else text[:4900] + "…"
